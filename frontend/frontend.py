@@ -22,9 +22,9 @@ app.secret_key = "secret"
 
 chatbot = FraudDetectionChatbot()  # Global instance
 
-FASTAPI_URL = "http://127.0.0.1:8000"
+FASTAPI_URL = os.environ.get("BACKEND_URL", "http://127.0.0.1:8000")
 LOGIN_ENDPOINT = f"{FASTAPI_URL}/auth/login"
-DB_FILE = "users.db"
+DB_FILE = os.environ.get("USERS_DB", "users.db")
 
 def get_db():
     conn = sqlite3.connect(DB_FILE)

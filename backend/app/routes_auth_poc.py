@@ -4,21 +4,21 @@ import bcrypt
 from fastapi import APIRouter
 from typing import List
 
-from pathlib import Path
-# import your pydantic schemas (adjust import path if necessary)
+import hashlib
 from .schemas import LoginRequest, LoginResponse, AlgorithmsResponse
+from .paths import users_db_path
 
-# Resolve users.db relative to the repository structure:
-# this file lives at backend/app/routes_auth_poc.py and the DB is at backend/users.db
-DB_FILE = str(Path(__file__).resolve().parents[1] / "users.db")
+DB_FILE = users_db_path()
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 def _verify_password(plain: str, hashed: str) -> bool:
     try:
-        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+        if bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8")):
+            return True
     except Exception:
-        return False
+        pass
+    return hashlib.sha256(plain.encode("utf-8")).hexdigest() == hashed
 
 
 @router.post("/login", response_model=LoginResponse)

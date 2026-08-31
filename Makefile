@@ -8,7 +8,7 @@ PIP=$(VENV)/bin/pip
 PYTHON=$(VENV)/bin/python
 UVICORN=$(VENV)/bin/uvicorn
 
-.PHONY: default venv install run health score clean
+.PHONY: default venv install run health score clean docker-up test
 
 default: run
 
@@ -87,6 +87,12 @@ metrics-svm:
 
 metrics-knn:
 		curl -X GET "http://127.0.0.1:8000/metrics?algorithm=knn"
+
+test:
+	PYTHONPATH=$(BACKEND) $(PYTHON) -m pytest backend/tests -q
+
+docker-up:
+	docker compose up --build
 
 clean:
 	rm -rf $(VENV) $(BACKEND)/fraud.db

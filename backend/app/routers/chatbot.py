@@ -6,13 +6,13 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from typing import Dict, Optional, List
 import sqlite3
-from pathlib import Path
 from ..chatbot_nlp import chatbot
+from ..paths import users_db_path
 
 router = APIRouter(prefix="/chatbot", tags=["chatbot"])
 
 # Database paths
-USERS_DB = str(Path(__file__).resolve().parents[2] / "users.db")
+USERS_DB = users_db_path()
 
 class ChatMessage(BaseModel):
     message: str
