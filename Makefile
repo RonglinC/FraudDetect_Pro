@@ -89,7 +89,7 @@ metrics-knn:
 		curl -X GET "http://127.0.0.1:8000/metrics?algorithm=knn"
 
 test:
-	$(PYTHON) -m pytest backend/tests -q
+	PYTHONPATH=$(BACKEND) $(PYTHON) -m pytest backend/tests -q
 
 docker-up:
 	docker compose up --build
