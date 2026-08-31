@@ -5,14 +5,15 @@ import sqlite3
 import numpy as np
 from pathlib import Path
 from typing import Dict, Any, Optional, Tuple, List
-from . import ml_models
+from . import anomaly, llm_assistant, ml_models, pipeline
+from .paths import users_db_path
 
 class FraudDetectionChatbot:
     def __init__(self, backend_url: str = "http://127.0.0.1:8000"):
         self.backend_url = backend_url
         self.session_state = {}  # Will store user session data
         
-        self.users_db_path = str(Path(__file__).resolve().parents[2] / "users.db")
+        self.users_db_path = users_db_path()
         
         self.amount_patterns = [
             r'\$?(\d+(?:\.\d{2})?)',  # $123.45 or 123.45
@@ -197,47 +198,10 @@ class FraudDetectionChatbot:
         return any(keyword in text for keyword in history_keywords)
 
     def build_transaction_vector(self, amount: float, merchant: str = None, time: int = None) -> Dict[str, float]:
-        # Create base vector with all required fields
-        transaction = {
-            "Time": time or 10000,  # Default time if not provided
-            "Amount": amount,
-        }
-        
-        # Enhanced feature engineering for better fraud detection
-        # V1-V28 features that are more sensitive to fraud patterns
-        amount_log = np.log(max(amount, 0.01))  # Log transformation for amount
-        
-        for i in range(1, 29):
-            if i <= 14:
-                # Amount-based features with better fraud sensitivity
-                if amount > 1000:  # High amount transactions
-                    transaction[f"V{i}"] = (amount / 100.0) * ((-1) ** i) * 0.5
-                elif amount < 1:  # Micro transactions (often fraud testing)
-                    transaction[f"V{i}"] = amount * 10.0 * ((-1) ** i)
-                else:
-                    transaction[f"V{i}"] = amount_log * ((-1) ** i) * 0.2
-            else:
-                # Merchant and time-based features
-                base_val = 0.1 if merchant else 0.0
-                transaction[f"V{i}"] = base_val * ((-1) ** i)
-        
-        # Enhanced merchant-based risk scoring
-        if merchant:
-            merchant_lower = merchant.lower()
-            # High-value merchants that are often targeted for fraud
-            if 'starbucks' in merchant_lower and amount > 500:
-                transaction["V14"] = 2.5  # Suspicious: High amount at coffee shop
-                transaction["V15"] = 1.8
-            elif 'uber' in merchant_lower and amount > 300:
-                transaction["V16"] = 2.2  # Suspicious: High ride costs
-            elif 'whole foods' in merchant_lower and amount < 20:
-                transaction["V17"] = 1.5  # Suspicious: Very small grocery purchase
-            elif any(term in merchant_lower for term in ['unknown', 'suspicious']):
-                # Unknown merchants are high risk
-                for j in range(20, 28):
-                    transaction[f"V{j}"] = 1.0 + (j * 0.1)
-        
-        return transaction
+        vector = pipeline.build_inference_vector(amount, merchant)
+        if time is not None:
+            vector["Time"] = float(time)
+        return vector
 
     def call_ml_api(self, endpoint: str, method: str = "get", data: Dict = None, algorithm: str = None) -> Dict:
         """
@@ -638,46 +602,22 @@ What would you like to try?"""
             return f"Error: {str(e)}"
 
     def _handle_fraud_inquiry(self, user_session: Dict, message: str) -> str:
-        # Extract transaction details
         amount = self.extract_amount(message)
         merchant = self.extract_merchant(message)
-        
+
         if not amount:
             return "I need the transaction amount. Try: 'Check transaction for $150' or 'Is $75 at Starbucks fraud?'"
-        
-        # Build transaction vector
-        transaction_data = self.build_transaction_vector(amount, merchant)
-        
-        # Try ML model first, fallback to business rules if it fails
-        try:
-            algorithm = user_session.get("algorithm", "ann")
-            result = self.call_ml_api("/score", transaction_data, algorithm)
-            
-            # If ML model fails, use business rules as fallback
-            if "error" in result or "Model ann not loaded" in str(result):
-                return self._handle_fraud_inquiry_fallback(amount, merchant, algorithm)
-            
-            # Enhanced fraud detection with business rules
-            ml_score = result.get("score", 0)
-            
-            # Apply business rule enhancements for known fraud patterns
-            enhanced_score = self._apply_fraud_business_rules(amount, merchant, ml_score)
-            
-            # Update result with enhanced score
-            result["score"] = enhanced_score
-            
-            # Recalculate decision with new score
-            if enhanced_score < 0.01:  # Less than 1%
-                result["decision"] = "allow"
-            elif enhanced_score < 0.05:  # 1-5%
-                result["decision"] = "challenge" 
-            else:  # Above 5%
-                result["decision"] = "block"
-            
-            return self._format_fraud_response(result, amount, merchant, algorithm)
-        except Exception as e:
-            # Fallback to business rules if ML completely fails
-            return self._handle_fraud_inquiry_fallback(amount, merchant, user_session.get("algorithm", "ann"))
+
+        algorithm = user_session.get("algorithm", "ann")
+        vector = self.build_transaction_vector(amount, merchant)
+        scored = anomaly.score_transaction(vector, merchant, algorithm)
+        analysis = llm_assistant.analyze_transaction_behavior(
+            amount,
+            merchant,
+            scored,
+            {"user_id": user_session.get("user_id"), "message": message},
+        )
+        return analysis["explanation"]
 
     def _handle_fraud_inquiry_fallback(self, amount: float, merchant: str, algorithm: str) -> str:
         """Fallback fraud detection using only business rules"""
@@ -703,35 +643,7 @@ What would you like to try?"""
         return self._format_fraud_response(result, amount, merchant, algorithm)
 
     def _apply_fraud_business_rules(self, amount: float, merchant: str, base_score: float) -> float:
-        """Apply business rules to enhance fraud detection"""
-        score = base_score
-        
-        # Rule 1: High amounts at coffee shops (like the Starbucks case)
-        if merchant and 'starbucks' in merchant.lower() and amount > 500:
-            score = max(score, 0.08)  # 8% risk - requires review
-            
-        # Rule 2: Very high amounts at any merchant
-        if amount > 10000:
-            score = max(score, 0.06)  # 6% risk
-            
-        # Rule 3: Micro transactions (fraud testing)
-        if amount < 0.1:
-            score = max(score, 0.07)  # 7% risk
-            
-        # Rule 4: Unknown or suspicious merchants
-        if merchant and any(term in merchant.lower() for term in ['unknown', 'suspicious']):
-            score = max(score, 0.12)  # 12% risk - block
-            
-        # Rule 5: High ride sharing costs
-        if merchant and 'uber' in merchant.lower() and amount > 300:
-            score = max(score, 0.04)  # 4% risk
-            
-        # Rule 6: Unusual grocery amounts
-        if merchant and 'whole foods' in merchant.lower():
-            if amount < 5 or amount > 500:
-                score = max(score, 0.03)  # 3% risk
-        
-        return min(score, 1.0)  # Cap at 100%
+        return anomaly.apply_behavioral_rules(amount, merchant, base_score)["score"]
 
     def _format_fraud_response(self, result: Dict, amount: float, merchant: str, algorithm: str) -> str:
         score = result.get("score", 0)

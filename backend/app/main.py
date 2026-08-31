@@ -3,12 +3,13 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Optional
 import sqlite3
-from pathlib import Path
 import logging
 
-from . import ml_models
+from . import anomaly, ml_models, pipeline
 from .routes_auth_poc import router as auth_poc_router
 from .routers.chatbot import router as chatbot_router
+from .routers.platform import router as platform_router
+from .paths import users_db_path
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -26,24 +27,32 @@ app.add_middleware(
 # Include routers
 app.include_router(auth_poc_router)
 app.include_router(chatbot_router)
+app.include_router(platform_router)
 
 # ----------------------------
 # Database
 # ----------------------------
-DB_PATH = str(Path(__file__).resolve().parents[1] / "users.db")
+DB_PATH = users_db_path()
 
 # ----------------------------
 # Startup: load/train ANN model
 # ----------------------------
 @app.on_event("startup")
 def train_models_on_startup():
-    """Train or load ANN model at startup"""
-    # Force retrain to fix sklearn version compatibility issues
-    success = ml_models.train_algorithm("ann", force_retrain=True)
+    """Load pickled models; fit the log pipeline and anonymous-pattern detector."""
+    success = ml_models.train_algorithm("ann", force_retrain=False)
     if success:
         logger.info("Startup: ANN model ready")
     else:
         logger.error("Startup: Failed to load/train ANN model")
+    try:
+        processor = pipeline.get_processor()
+        if processor.is_fitted:
+            vectors = processor.fit_from_logs()
+            anomaly.fit_anonymous_detector(vectors)
+            logger.info("Startup: ingestion pipeline and IsolationForest ready")
+    except Exception as exc:
+        logger.warning("Startup: pipeline/anomaly init skipped: %s", exc)
 
 # ----------------------------
 # User Authentication
@@ -180,28 +189,31 @@ def get_homepage_transactions(username: str, limit: int = Query(10, ge=1, le=50)
 @app.post("/score")
 async def score(payload: dict, algorithm: Optional[str] = Query(None)):
     algo = algorithm or ml_models._active_algorithm
+    merchant = payload.get("merchant") or payload.get("Merchant")
 
-    if not ml_models.is_ready(algo):
-        return JSONResponse(status_code=503, content={"error": f"Model {algo} not loaded"})
+    if "V1" not in payload and "Amount" in payload:
+        payload = {
+            **pipeline.build_inference_vector(
+                float(payload.get("Amount", 0)),
+                merchant,
+                payload.get("location"),
+            ),
+            **{k: v for k, v in payload.items() if k in ("merchant", "location")},
+        }
 
     try:
-        result = ml_models.predict_fraud(payload, algo)
-        score_val = result["score"]
+        result = anomaly.score_transaction(payload, merchant, algo)
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
 
-    decision = (
-        "allow" if score_val < 0.25
-        else "challenge" if score_val < 0.60
-        else "block"
-    )
-
     return {
-        "score": score_val,
-        "decision": decision,
+        "score": result["score"],
+        "decision": result["decision"],
         "algorithm": result["algorithm"],
         "confidence": result["confidence"],
-        "model_version": "v1.0"
+        "behavior_flags": result["behavior_flags"],
+        "anonymous_pattern": result["anonymous_pattern"],
+        "model_version": result["model_version"],
     }
 
 # ----------------------------
